@@ -192,8 +192,8 @@ def _stream_mix_kernel(
     h2 = tl.load(h_base + 2 * stride_h_n + d_offs * stride_h_d, mask=d_mask, other=0.0).to(tl.float32)
     h3 = tl.load(h_base + 3 * stride_h_n + d_offs * stride_h_d, mask=d_mask, other=0.0).to(tl.float32)
 
-    # Load H_pre[b,:] - pre-mixing weights (sum to 1)
-    hp_base = H_pre_ptr + b * 4
+    # Load H_pre[b,s,:] - per-position pre-mixing weights (sum to 1)
+    hp_base = H_pre_ptr + pid_bs * 4
     hp0 = tl.load(hp_base + 0).to(tl.float32)
     hp1 = tl.load(hp_base + 1).to(tl.float32)
     hp2 = tl.load(hp_base + 2).to(tl.float32)
@@ -204,8 +204,8 @@ def _stream_mix_kernel(
     bi_base = branch_input_ptr + b * stride_bi_b + s * stride_bi_s
     tl.store(bi_base + d_offs * stride_bi_d, branch, mask=d_mask)
 
-    # Load H_res[b,:,:] - 4x4 doubly stochastic matrix
-    hr_base = H_res_ptr + b * 16
+    # Load H_res[b,s,:,:] - per-position 4x4 doubly stochastic matrix
+    hr_base = H_res_ptr + pid_bs * 16
     hr00 = tl.load(hr_base + 0).to(tl.float32)
     hr01 = tl.load(hr_base + 1).to(tl.float32)
     hr02 = tl.load(hr_base + 2).to(tl.float32)
@@ -288,8 +288,8 @@ def _add_residual_kernel(
     bo_base = branch_output_ptr + b * stride_bo_b + s * stride_bo_s
     branch = tl.load(bo_base + d_offs * stride_bo_d, mask=d_mask, other=0.0).to(tl.float32)
 
-    # Load H_post[b,:] - post-distribution weights
-    hp_base = H_post_ptr + b * 4
+    # Load H_post[b,s,:] - per-position post-distribution weights
+    hp_base = H_post_ptr + pid_bs * 4
     hp0 = tl.load(hp_base + 0).to(tl.float32)
     hp1 = tl.load(hp_base + 1).to(tl.float32)
     hp2 = tl.load(hp_base + 2).to(tl.float32)
@@ -622,10 +622,10 @@ def stream_mix_forward(
     
     Args:
         H: Hyper-hidden state [batch, seq, 4, dim]
-        H_pre: Pre-mixing weights [batch, 4], should sum to 1
-        H_res: Residual mixing matrix [batch, 4, 4], doubly stochastic
+        H_pre: Per-position pre-mixing weights [batch, seq, 4], should sum to 1
+        H_res: Per-position residual mixing matrix [batch, seq, 4, 4], doubly stochastic
         block_dim: Tile size for dimension axis
-        
+
     Returns:
         branch_input: Weighted sum of streams [batch, seq, dim]
         H_residual: Mixed residual streams [batch, seq, 4, dim]
@@ -661,9 +661,9 @@ def add_residual_forward(
     Args:
         H_residual: Residual streams [batch, seq, 4, dim]
         branch_output: Layer output [batch, seq, dim]
-        H_post: Post-distribution weights [batch, 4], values in (0, 2)
+        H_post: Per-position post-distribution weights [batch, seq, 4], values in (0, 2)
         block_dim: Tile size for dimension axis
-        
+
     Returns:
         H_new: Updated hyper-hidden [batch, seq, 4, dim]
     """

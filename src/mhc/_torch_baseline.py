@@ -118,27 +118,20 @@ def fused_stream_mix_torch(
     Stream mixing operation (PyTorch baseline).
 
     Computes:
-    - branch_input = einsum('bn,bsnd->bsd', H_pre, H)
-    - H_residual = einsum('bnm,bsmd->bsnd', H_res, H)
+    - branch_input = einsum('bsn,bsnd->bsd', H_pre, H)
+    - H_residual = einsum('bsnm,bsmd->bsnd', H_res, H)
 
     Args:
         H: Hyper-hidden state (batch, seq, 4, dim)
-        H_pre: Pre-mixing weights (batch, 4), should sum to 1
-        H_res: Residual mixing matrix (batch, 4, 4), doubly stochastic
+        H_pre: Per-position pre-mixing weights (batch, seq, 4), should sum to 1
+        H_res: Per-position residual mixing matrix (batch, seq, 4, 4), doubly stochastic
 
     Returns:
         branch_input: Weighted sum of streams (batch, seq, dim)
         H_residual: Mixed residual streams (batch, seq, 4, dim)
     """
-    # branch_input = weighted sum of streams over stream dimension
-    # H_pre: (batch, 4), H: (batch, seq, 4, dim)
-    # einsum: 'bn,bsnd->bsd'
-    branch_input = torch.einsum('bn,bsnd->bsd', H_pre, H)
-
-    # H_residual = matrix multiply over stream dimension
-    # H_res: (batch, 4, 4), H: (batch, seq, 4, dim)
-    # einsum: 'bnm,bsmd->bsnd'
-    H_residual = torch.einsum('bnm,bsmd->bsnd', H_res, H)
+    branch_input = torch.einsum('bsn,bsnd->bsd', H_pre, H)
+    H_residual = torch.einsum('bsnm,bsmd->bsnd', H_res, H)
 
     return branch_input, H_residual
 
@@ -154,14 +147,13 @@ def fused_add_residual_torch(
     Args:
         H_residual: Residual streams (batch, seq, 4, dim)
         branch_output: Layer output (batch, seq, dim)
-        H_post: Post-distribution weights (batch, 4)
+        H_post: Per-position post-distribution weights (batch, seq, 4)
 
     Returns:
         H_new: Updated hyper-hidden (batch, seq, 4, dim)
     """
-    # H_post: (batch, 4) -> (batch, 1, 4, 1) for broadcasting
-    # branch_output: (batch, seq, dim) -> (batch, seq, 1, dim)
-    H_new = H_residual + H_post[:, None, :, None] * branch_output[:, :, None, :]
+    # H_post: (batch, seq, 4) -> (batch, seq, 4, 1) for broadcasting
+    H_new = H_residual + H_post[:, :, :, None] * branch_output[:, :, None, :]
 
     return H_new
 
@@ -251,50 +243,50 @@ class HyperConnectionTorch(nn.Module):
     def _compute_weights(self, H: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute constrained connection weights from input."""
         n = self.num_streams
-        batch = H.shape[0]
+        batch, seq = H.shape[0], H.shape[1]
 
         if not self.dynamic:
-            # Static weights
-            H_post = torch.sigmoid(self.H_post_base).unsqueeze(0).expand(batch, -1)
+            # Static weights — same for every position, expanded to (batch, seq, n)
+            H_post = torch.sigmoid(self.H_post_base)[None, None, :].expand(batch, seq, -1)
             H_pre = torch.sigmoid(self.H_pre_base)
-            H_pre = (H_pre / (H_pre.sum() + 1e-8)).unsqueeze(0).expand(batch, -1)
-            H_res = sinkhorn_knopp_torch(
+            H_pre = (H_pre / (H_pre.sum() + 1e-8))[None, None, :].expand(batch, seq, -1)
+            H_res_single = sinkhorn_knopp_torch(
                 self.H_res_base.unsqueeze(0).expand(batch, -1, -1).contiguous(),
                 self.sinkhorn_iters
-            )
+            )  # (batch, 4, 4)
+            H_res = H_res_single.unsqueeze(1).expand(batch, seq, -1, -1)
             return H_post.contiguous(), H_pre.contiguous(), H_res.contiguous()
 
         if self.use_fused_weights:
-            # Fused path (Eq. 14-19 from paper)
-            # Mean pool across sequence: [batch, seq, n, dim] -> [batch, n*dim]
-            x = H.mean(dim=1).reshape(batch, n * self.dim)
-            
-            # Build combined bias from base parameters
-            # Layout: [H_pre_base (n), H_post_base (n), H_res_base (n*n)]
+            # Fused path (Eq. 14-19 from paper), per-token
+            x = H.reshape(batch * seq, n * self.dim)
+
             bias = torch.cat([
                 self.H_pre_base,
                 self.H_post_base,
                 self.H_res_base.flatten(),
             ])
-            
+
             H_pre, H_post, H_res = fused_dynamic_weights_torch(
                 x, self.phi, bias,
                 self.alpha_pre, self.alpha_post, self.alpha_res,
                 self.sinkhorn_iters, self.eps,
             )
-            
+
+            H_pre = H_pre.reshape(batch, seq, n)
+            H_post = H_post.reshape(batch, seq, n)
+            H_res = H_res.reshape(batch, seq, n, n)
+
             return H_post.contiguous(), H_pre.contiguous(), H_res.contiguous()
 
-        # Original path: separate projections
-        # Mean pool with RMSNorm
-        H_flat = H.mean(dim=1).reshape(batch, n * self.dim)
-        # Apply RMSNorm manually
+        # Original path: separate projections, per-token
+        H_flat = H.reshape(batch * seq, n * self.dim)
         rms = torch.sqrt((H_flat * H_flat).mean(dim=-1, keepdim=True) + self.eps)
         H_flat = H_flat / rms
 
         delta_post = self.W_post(H_flat) * self.scale_post
         delta_pre = self.W_pre(H_flat) * self.scale_pre
-        delta_res = self.W_res(H_flat).reshape(batch, n, n) * self.scale_res
+        delta_res = self.W_res(H_flat).reshape(batch * seq, n, n) * self.scale_res
 
         # Apply constraints
         H_post = torch.sigmoid(self.H_post_base + delta_post)
@@ -306,6 +298,10 @@ class HyperConnectionTorch(nn.Module):
             (self.H_res_base + delta_res).contiguous(),
             self.sinkhorn_iters
         )
+
+        H_post = H_post.reshape(batch, seq, n)
+        H_pre = H_pre.reshape(batch, seq, n)
+        H_res = H_res.reshape(batch, seq, n, n)
 
         return H_post.contiguous(), H_pre.contiguous(), H_res.contiguous()
 

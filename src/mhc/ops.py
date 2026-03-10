@@ -251,8 +251,8 @@ def fused_stream_mix(
 
     Args:
         H: Hyper-hidden state (batch, seq, 4, dim)
-        H_pre: Pre-mixing weights (batch, 4), should sum to 1
-        H_res: Residual mixing matrix (batch, 4, 4), doubly stochastic
+        H_pre: Per-position pre-mixing weights (batch, seq, 4), should sum to 1
+        H_res: Per-position residual mixing matrix (batch, seq, 4, 4), doubly stochastic
 
     Returns:
         branch_input: Weighted sum of streams (batch, seq, dim)
@@ -270,7 +270,7 @@ def fused_add_residual(
     Args:
         H_residual: Residual streams (batch, seq, 4, dim)
         branch_output: Layer output (batch, seq, dim)
-        H_post: Post-distribution weights (batch, 4)
+        H_post: Per-position post-distribution weights (batch, seq, 4)
 
     Returns:
         H_new: Updated hyper-hidden (batch, seq, 4, dim)
@@ -304,7 +304,7 @@ def fused_dynamic_weights(
     - Single kernel computes Eq. 14-19 in one pass
     
     Args:
-        x: Input tensor [batch, in_dim] - mean-pooled flattened hyper-hidden
+        x: Input tensor [batch_x_seq, in_dim] - per-token flattened hyper-hidden
         phi: Combined projection matrix [in_dim, n^2 + 2n]
         bias: Combined bias [n^2 + 2n] (absorbs base params)
         alpha_pre: Scale for H_pre projection (scalar tensor)
@@ -312,11 +312,11 @@ def fused_dynamic_weights(
         alpha_res: Scale for H_res projection (scalar tensor)
         sinkhorn_iters: Iterations for doubly stochastic projection
         eps: Numerical stability constant
-        
+
     Returns:
-        H_pre: Pre-mixing weights [batch, n], normalized to sum=1
-        H_post: Post-distribution weights [batch, n], values in (0, 2)
-        H_res: Residual mixing matrix [batch, n, n], doubly stochastic
+        H_pre: Pre-mixing weights [batch_x_seq, n], normalized to sum=1
+        H_post: Post-distribution weights [batch_x_seq, n], values in (0, 2)
+        H_res: Residual mixing matrix [batch_x_seq, n, n], doubly stochastic
     """
     return _FusedDynamicWeights.apply(
         x, phi, bias, alpha_pre, alpha_post, alpha_res, sinkhorn_iters, eps

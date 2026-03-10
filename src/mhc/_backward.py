@@ -295,7 +295,7 @@ def _add_residual_backward_kernel(
     Args:
         dH_new_ptr: Upstream gradient [batch, seq, 4, dim]
         branch_output_ptr: Layer output from forward [batch, seq, dim]
-        H_post_ptr: Post-distribution weights [batch, 4]
+        H_post_ptr: Per-position post-distribution weights [batch, seq, 4]
         dH_residual_ptr: Output gradient [batch, seq, 4, dim]
         d_branch_output_ptr: Output gradient [batch, seq, dim]
         dH_post_partial_ptr: Partial sums [batch, seq, num_d_blocks, 4]
@@ -312,8 +312,8 @@ def _add_residual_backward_kernel(
     d_offs = pid_d * BLOCK_DIM + tl.arange(0, BLOCK_DIM)
     d_mask = d_offs < dim
 
-    # Load H_post[b,:] and branch_output[b,s,:]
-    hp_base = H_post_ptr + b * 4
+    # Load H_post[b,s,:] and branch_output[b,s,:]
+    hp_base = H_post_ptr + pid_bs * 4
     hp0 = tl.load(hp_base + 0).to(tl.float32)
     hp1 = tl.load(hp_base + 1).to(tl.float32)
     hp2 = tl.load(hp_base + 2).to(tl.float32)
@@ -388,8 +388,8 @@ def _stream_mix_backward_kernel(
         d_branch_input_ptr: Upstream gradient [batch, seq, dim]
         dH_residual_ptr: Upstream gradient [batch, seq, 4, dim]
         H_ptr: Input hyper-hidden from forward [batch, seq, 4, dim]
-        H_pre_ptr: Pre-mixing weights [batch, 4]
-        H_res_ptr: Residual mixing matrix [batch, 4, 4]
+        H_pre_ptr: Per-position pre-mixing weights [batch, seq, 4]
+        H_res_ptr: Per-position residual mixing matrix [batch, seq, 4, 4]
         dH_ptr: Output gradient w.r.t. H [batch, seq, 4, dim]
         dH_pre_partial_ptr: Partial sums [batch, seq, num_d_blocks, 4]
         dH_res_partial_ptr: Partial sums [batch, seq, num_d_blocks, 16]
@@ -413,14 +413,14 @@ def _stream_mix_backward_kernel(
     h2 = tl.load(h_base + 2 * stride_h_n + d_offs * stride_h_d, mask=d_mask, other=0.0).to(tl.float32)
     h3 = tl.load(h_base + 3 * stride_h_n + d_offs * stride_h_d, mask=d_mask, other=0.0).to(tl.float32)
 
-    # Load weights H_pre[b,:] and H_res[b,:,:]
-    hp_base = H_pre_ptr + b * 4
+    # Load weights H_pre[b,s,:] and H_res[b,s,:,:]
+    hp_base = H_pre_ptr + pid_bs * 4
     hp0 = tl.load(hp_base + 0).to(tl.float32)
     hp1 = tl.load(hp_base + 1).to(tl.float32)
     hp2 = tl.load(hp_base + 2).to(tl.float32)
     hp3 = tl.load(hp_base + 3).to(tl.float32)
 
-    hr_base = H_res_ptr + b * 16
+    hr_base = H_res_ptr + pid_bs * 16
     hr00 = tl.load(hr_base + 0).to(tl.float32)
     hr01 = tl.load(hr_base + 1).to(tl.float32)
     hr02 = tl.load(hr_base + 2).to(tl.float32)
@@ -540,13 +540,13 @@ def add_residual_backward(
     Args:
         dH_new: Upstream gradient [batch, seq, 4, dim]
         branch_output: Layer output from forward [batch, seq, dim]
-        H_post: Post-distribution weights [batch, 4]
+        H_post: Per-position post-distribution weights [batch, seq, 4]
         block_dim: Tile size for dimension axis
-        
+
     Returns:
         dH_residual: Gradient w.r.t. H_residual [batch, seq, 4, dim]
         d_branch_output: Gradient w.r.t. branch_output [batch, seq, dim]
-        dH_post: Gradient w.r.t. H_post [batch, 4]
+        dH_post: Gradient w.r.t. H_post [batch, seq, 4]
     """
     batch, seq, num_streams, dim = dH_new.shape
 
@@ -569,8 +569,8 @@ def add_residual_backward(
         BLOCK_DIM=block_dim,
     )
 
-    # Use PyTorch's optimized parallel reduction for weight gradients
-    dH_post = dH_post_partial.sum(dim=(1, 2)).to(dH_new.dtype)
+    # Reduce over d_blocks only — preserve per-position gradients (batch, seq, 4)
+    dH_post = dH_post_partial.sum(dim=2).to(dH_new.dtype)
 
     return dH_residual, d_branch_output, dH_post
 
@@ -587,14 +587,14 @@ def stream_mix_backward(
         d_branch_input: Upstream gradient [batch, seq, dim]
         dH_residual: Upstream gradient [batch, seq, 4, dim]
         H: Input hyper-hidden from forward [batch, seq, 4, dim]
-        H_pre: Pre-mixing weights [batch, 4]
-        H_res: Residual mixing matrix [batch, 4, 4]
+        H_pre: Per-position pre-mixing weights [batch, seq, 4]
+        H_res: Per-position residual mixing matrix [batch, seq, 4, 4]
         block_dim: Tile size for dimension axis
-        
+
     Returns:
         dH: Gradient w.r.t. H [batch, seq, 4, dim]
-        dH_pre: Gradient w.r.t. H_pre [batch, 4]
-        dH_res: Gradient w.r.t. H_res [batch, 4, 4]
+        dH_pre: Gradient w.r.t. H_pre [batch, seq, 4]
+        dH_res: Gradient w.r.t. H_res [batch, seq, 4, 4]
     """
     batch, seq, num_streams, dim = H.shape
 
@@ -619,8 +619,8 @@ def stream_mix_backward(
         BLOCK_DIM=block_dim,
     )
 
-    # Use PyTorch's optimized parallel reduction for weight gradients
-    dH_pre = dH_pre_partial.sum(dim=(1, 2)).to(H.dtype)
-    dH_res = dH_res_partial.sum(dim=(1, 2)).reshape(batch, 4, 4).to(H.dtype)
+    # Reduce over d_blocks only — preserve per-position gradients
+    dH_pre = dH_pre_partial.sum(dim=2).to(H.dtype)
+    dH_res = dH_res_partial.sum(dim=2).reshape(batch, seq, 4, 4).to(H.dtype)
 
     return dH, dH_pre, dH_res
