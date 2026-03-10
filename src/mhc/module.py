@@ -105,23 +105,25 @@ class HyperConnection(nn.Module):
         n = self.num_streams
         batch = H.shape[0]
 
+        seq = H.shape[1]
+
         if not self.dynamic:
-            # Static weights
-            H_post = torch.sigmoid(self.H_post_base).unsqueeze(0).expand(batch, -1)
+            # Static weights — same for every position, expanded to (batch, seq, n)
+            H_post = torch.sigmoid(self.H_post_base)[None, None, :].expand(batch, seq, -1)
             H_pre = torch.sigmoid(self.H_pre_base)
-            H_pre = (H_pre / (H_pre.sum() + 1e-8)).unsqueeze(0).expand(batch, -1)
-            H_res = sinkhorn_knopp(
+            H_pre = (H_pre / (H_pre.sum() + 1e-8))[None, None, :].expand(batch, seq, -1)
+            H_res_single = sinkhorn_knopp(
                 self.H_res_base.unsqueeze(0).expand(batch, -1, -1).contiguous(),
                 self.sinkhorn_iters
-            )
+            )  # (batch, 4, 4)
+            H_res = H_res_single.unsqueeze(1).expand(batch, seq, -1, -1)
             return H_post.contiguous(), H_pre.contiguous(), H_res.contiguous()
 
         if self.use_fused_weights:
-            # Fused kernel path V2 (Eq. 14-19 from paper)
-            # Optimizations: transposed phi, fully fused Sinkhorn, coalesced access
-            # Mean pool across sequence: [batch, seq, n, dim] -> [batch, n*dim]
-            x = H.mean(dim=1).reshape(batch, n * self.dim)
-            
+            # Fused kernel path (Eq. 14-19 from paper)
+            # Per-token: flatten (batch, seq) into batch dimension
+            x = H.reshape(batch * seq, n * self.dim)
+
             # Build combined bias from base parameters
             # Layout: [H_pre_base (n), H_post_base (n), H_res_base (n*n)]
             bias = torch.cat([
@@ -129,25 +131,28 @@ class HyperConnection(nn.Module):
                 self.H_post_base,
                 self.H_res_base.flatten(),
             ])
-            
+
             H_pre, H_post, H_res = fused_dynamic_weights(
                 x, self.phi, bias,
                 self.alpha_pre, self.alpha_post, self.alpha_res,
                 self.sinkhorn_iters, self.eps,
             )
-            
+
+            # Reshape from (batch*seq, n) back to (batch, seq, n)
+            H_pre = H_pre.reshape(batch, seq, n)
+            H_post = H_post.reshape(batch, seq, n)
+            H_res = H_res.reshape(batch, seq, n, n)
+
             return H_post.contiguous(), H_pre.contiguous(), H_res.contiguous()
 
-        # Original path: separate projections
-        # Mean pool with RMSNorm (separate norm layer)
-        H_flat = H.mean(dim=1).reshape(batch, n * self.dim)
-        # Apply RMSNorm manually since we don't have the norm layer in this path
+        # Original path: separate projections, per-token
+        H_flat = H.reshape(batch * seq, n * self.dim)
         rms = torch.sqrt((H_flat * H_flat).mean(dim=-1, keepdim=True) + self.eps)
         H_flat = H_flat / rms
 
         delta_post = self.W_post(H_flat) * self.scale_post
         delta_pre = self.W_pre(H_flat) * self.scale_pre
-        delta_res = self.W_res(H_flat).reshape(batch, n, n) * self.scale_res
+        delta_res = self.W_res(H_flat).reshape(batch * seq, n, n) * self.scale_res
 
         # Apply constraints
         H_post = torch.sigmoid(self.H_post_base + delta_post)
@@ -159,6 +164,11 @@ class HyperConnection(nn.Module):
             (self.H_res_base + delta_res).contiguous(),
             self.sinkhorn_iters
         )
+
+        # Reshape to (batch, seq, n) / (batch, seq, n, n)
+        H_post = H_post.reshape(batch, seq, n)
+        H_pre = H_pre.reshape(batch, seq, n)
+        H_res = H_res.reshape(batch, seq, n, n)
 
         return H_post.contiguous(), H_pre.contiguous(), H_res.contiguous()
 
